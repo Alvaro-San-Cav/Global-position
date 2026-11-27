@@ -18,6 +18,7 @@ import math
 import os
 import re
 import shutil
+from collections import Counter
 from datetime import date, datetime, timedelta
 
 import pandas as pd
@@ -36,7 +37,9 @@ def _backup_file(src_path: str) -> None:
     os.makedirs(config.BACKUP_DIR, exist_ok=True)
     stem = os.path.splitext(os.path.basename(src_path))[0]
     dest = os.path.join(config.BACKUP_DIR, f"{stem}_{date.today().isoformat()}.csv")
-    shutil.copy2(src_path, dest)
+    # copy (not copy2): copy2 keeps the source mtime, so a backup of a file
+    # untouched for > BACKUP_RETENTION_DAYS was pruned right after creation.
+    shutil.copy(src_path, dest)
     _prune_backups(stem)
 
 
@@ -488,7 +491,7 @@ def load_crypto_operations() -> pd.DataFrame:
         if not sources:
             return pd.DataFrame(columns=cols)
 
-        frames: list[pd.DataFrame] = []
+        per_file: list[list[dict]] = []
         for src in sources:
             pattern = src.get("file_pattern", "")
             for base_dir in [config.PROCESSING_DIR, config.INPUT_DIR]:
@@ -506,20 +509,15 @@ def load_crypto_operations() -> pd.DataFrame:
                         continue
                     parsed = _parse_crypto_rows(df_raw, src)
                     if parsed:
-                        frames.append(pd.DataFrame(parsed))
+                        per_file.append(parsed)
 
-        if not frames:
+        # Overlapping copies (input/ + processing/) are merged, but identical
+        # fills inside one export are kept.
+        rows = _merge_crypto_files(per_file)
+        if not rows:
             return pd.DataFrame(columns=cols)
 
-        df = pd.concat(frames, ignore_index=True)
-        # Keep one row per Date/Coin/Quantity key to avoid duplicates between
-        # input/ and processing/ copies of the same export.
-        df['_key'] = (
-            df['Date'].astype(str) + '_'
-            + df['Coin'].astype(str) + '_'
-            + df['Quantity'].astype(str)
-        )
-        df = df.drop_duplicates('_key').drop(columns=['_key'])
+        df = pd.DataFrame(rows)
         df['Date'] = pd.to_datetime(df['Date'], errors='coerce')
         return df.sort_values('Date').reset_index(drop=True)
 
@@ -574,6 +572,60 @@ def crypto_dedup_key(date, coin, quantity) -> str:
     return f"{d}|{str(coin).strip().upper()}|{q}"
 
 
+def _crypto_key_counts(df: pd.DataFrame) -> Counter:
+    """Multiset of crypto_dedup_key over a DataFrame (Date, Coin, Quantity)."""
+    if df is None or len(df) == 0:
+        return Counter()
+    return Counter(
+        crypto_dedup_key(d, c, q)
+        for d, c, q in zip(df['Date'], df['Coin'], df['Quantity'])
+    )
+
+
+def _merge_crypto_files(per_file_rows: list[list[dict]]) -> list[dict]:
+    """Union of rows from several exports, tolerant to overlapping files.
+
+    Within one file every row counts (identical fills are real). Across files
+    a key appears max(count per file) times, so the same export present in
+    both input/ and processing/ (or two overlapping date ranges) is not added
+    twice.
+    """
+    taken: Counter = Counter()
+    out: list[dict] = []
+    for rows in per_file_rows:
+        seen_here: Counter = Counter()
+        for r in rows:
+            key = crypto_dedup_key(r['Date'], r['Coin'], r['Quantity'])
+            seen_here[key] += 1
+            if seen_here[key] > taken[key]:
+                taken[key] += 1
+                out.append(r)
+    return out
+
+
+def _filter_new_crypto_rows(rows: list[dict], existing: Counter, tomb: set[str]):
+    """Split parsed rows into (new, n_duplicates) with MULTISET semantics.
+
+    Exchanges emit several identical fills in the same second (same coin and
+    amount). A plain set would collapse them into one; here each existing
+    occurrence absorbs exactly one incoming row, so N identical fills in the
+    export yield N rows. Tombstoned keys (rows deleted/edited by hand) are
+    always skipped.
+    """
+    remaining = Counter(existing)
+    new, n_dup = [], 0
+    for r in rows:
+        key = crypto_dedup_key(r['Date'], r['Coin'], r['Quantity'])
+        if key in tomb:
+            n_dup += 1
+        elif remaining[key] > 0:
+            remaining[key] -= 1
+            n_dup += 1
+        else:
+            new.append(r)
+    return new, n_dup
+
+
 def _tombstone_file() -> str:
     return os.path.join(config.PROCESSING_DIR, "crypto_deleted.json")
 
@@ -602,11 +654,27 @@ def update_crypto_tombstones(add=(), remove=()) -> None:
 
 
 def _parse_crypto_rows(df_raw: pd.DataFrame, src: dict) -> list[dict]:
-    """Parse a raw crypto export dataframe into normalised rows."""
+    """Parse a raw crypto export dataframe into normalised (signed) rows.
+
+    Sign rules when the export has an Operation column:
+      * ``buy_operations``  -> only their POSITIVE amounts are kept (inflows).
+      * ``sell_operations`` -> only their NEGATIVE amounts are kept (sells,
+        conversions to another coin, withdrawals). They are stored with a
+        negative Quantity, which ``core.calculate_crypto_portfolio`` treats as
+        an outflow (balance and net capital go down).
+      An operation may appear in both lists (e.g. "Binance Convert").
+    Without an Operation column (or with no lists configured) every non-zero
+    signed amount is kept as is.
+
+    ``exclude_coins`` drops fiat / stablecoin legs (EUR, USDT...) that are only
+    the funding side of a buy or the proceeds side of a sell.
+    """
     col_map      = src.get("column_map", {})
     coins_filter = set(c.upper() for c in src.get("coins", []))
     enforce_coins_filter = bool(src.get("enforce_coins_filter", False))
+    exclude_coins = set(str(c).upper() for c in src.get("exclude_coins", []))
     buy_ops      = set(src.get("buy_operations", []))
+    sell_ops     = set(src.get("sell_operations", []))
 
     date_col = col_map.get("Date", "UTC_Time")
     coin_col = col_map.get("Coin", "Coin")
@@ -621,19 +689,22 @@ def _parse_crypto_rows(df_raw: pd.DataFrame, src: dict) -> list[dict]:
             continue
         change = float(qty_raw)
 
-        # Coin filter
+        if change == 0 or not coin:
+            continue
+
+        # Coin filters
+        if coin in exclude_coins:
+            continue
         if enforce_coins_filter and coins_filter and coin not in coins_filter:
             continue
 
-        # Operation filter (if column exists)
-        if op_col in df_raw.columns and buy_ops:
+        # Operation + sign filter (if the export has an Operation column)
+        if op_col in df_raw.columns and (buy_ops or sell_ops):
             op = str(row.get(op_col, '')).strip()
-            if op not in buy_ops:
+            is_inflow = change > 0 and op in buy_ops
+            is_outflow = change < 0 and op in sell_ops
+            if not (is_inflow or is_outflow):
                 continue
-
-        # Only positive amounts
-        if change <= 0:
-            continue
 
         dt = pd.to_datetime(row.get(date_col), errors='coerce')
         if pd.isna(dt):
@@ -661,13 +732,7 @@ def preview_new_crypto_transactions() -> list[dict]:
 
     df_current = load_crypto_operations()
     tomb = load_crypto_tombstones()
-    existing = set()
-    if len(df_current) > 0:
-        existing = set(
-            df_current['Date'].astype(str) + '_'
-            + df_current['Coin'].astype(str) + '_'
-            + df_current['Quantity'].astype(str)
-        )
+    existing = _crypto_key_counts(df_current)
 
     for src in sources:
         pattern = src.get("file_pattern", "")
@@ -681,12 +746,9 @@ def preview_new_crypto_transactions() -> list[dict]:
             try:
                 df_raw = pd.read_csv(filepath)
                 file_rows = _parse_crypto_rows(df_raw, src)
-                entries, n_dup = [], 0
-                for r in file_rows:
-                    key = f"{r['Date']}_{r['Coin']}_{r['Quantity']}"
-                    if key in existing or crypto_dedup_key(r['Date'], r['Coin'], r['Quantity']) in tomb:
-                        n_dup += 1
-                        continue
+                fresh, n_dup = _filter_new_crypto_rows(file_rows, existing, tomb)
+                entries = []
+                for r in fresh:
                     entries.append({
                         "date": (r['Date'].strftime('%Y-%m-%d')
                                  if pd.notna(r['Date']) else str(r['Date'])),
@@ -726,7 +788,7 @@ def process_crypto_transactions() -> pd.DataFrame:
         return df_current
 
     log = config.get_logger()
-    new_rows: list[dict] = []
+    per_file: list[list[dict]] = []
 
     for src in sources:
         pattern        = src.get("file_pattern", "")
@@ -756,7 +818,7 @@ def process_crypto_transactions() -> pd.DataFrame:
                 df_raw = pd.read_csv(filepath)
                 file_rows = _parse_crypto_rows(df_raw, src)
 
-                new_rows.extend(file_rows)
+                per_file.append(file_rows)
                 if from_input:
                     os.remove(filepath)
                     print(f"  ✅ Processed & deleted: {fname}")
@@ -771,49 +833,32 @@ def process_crypto_transactions() -> pd.DataFrame:
                 print(f"  ❌ Error with {fname}: {e}")
                 log.error(f"process_crypto_transactions: error en {fname}: {e}")
 
+    new_rows = _merge_crypto_files(per_file)
     if not new_rows:
         print("ℹ️  No new crypto transactions found.")
         return df_current
 
-    df_new = pd.DataFrame(new_rows)
+    # Dedup against existing rows (multiset) + tombstones
     tomb = load_crypto_tombstones()
-    if tomb:
-        keep = [
-            crypto_dedup_key(r.Date, r.Coin, r.Quantity) not in tomb
-            for r in df_new.itertuples()
-        ]
-        df_new = df_new[keep].reset_index(drop=True)
-        if df_new.empty:
-            print("ℹ️  Only previously deleted crypto rows found. Nothing added.")
-            return df_current
+    fresh, n_dup = _filter_new_crypto_rows(new_rows, _crypto_key_counts(df_current), tomb)
+    if n_dup > 0:
+        print(f"ℹ️  {n_dup} duplicate(s)/deleted row(s) skipped.")
+    if not fresh:
+        print("ℹ️  No new crypto transactions found.")
+        return df_current
 
-    # Dedup against existing
-    n_dup = 0
+    df_new = pd.DataFrame(fresh)
     if len(df_current) > 0:
-        df_current['_key'] = (
-            df_current['Date'].astype(str) + '_'
-            + df_current['Coin'] + '_'
-            + df_current['Quantity'].astype(str)
-        )
-        df_new['_key'] = (
-            df_new['Date'].astype(str) + '_'
-            + df_new['Coin'] + '_'
-            + df_new['Quantity'].astype(str)
-        )
-        existing = set(df_current['_key'])
-        df_unique = df_new[~df_new['_key'].isin(existing)].drop(columns=['_key'])
-        df_current = df_current.drop(columns=['_key'])
-        df_updated = pd.concat([df_current, df_unique], ignore_index=True)
-        n_dup = len(df_new) - len(df_unique)
-        if n_dup > 0:
-            print(f"ℹ️  {n_dup} duplicate(s) skipped.")
+        df_updated = pd.concat([df_current, df_new], ignore_index=True)
     else:
         df_updated = df_new
 
-    df_updated = df_updated.sort_values('Date')
+    df_updated['_sort'] = pd.to_datetime(df_updated['Date'], errors='coerce')
+    df_updated = (df_updated.sort_values('_sort', kind='stable')
+                  .drop(columns=['_sort']).reset_index(drop=True))
     save_crypto_operations(df_updated)
     log.info(
         f"process_crypto_transactions: {len(df_updated)} filas totales guardadas "
-        f"(nuevas={len(df_new) - n_dup} duplicadas={n_dup}) → {config.CRYPTO_DB}"
+        f"(nuevas={len(fresh)} duplicadas={n_dup}) → {config.CRYPTO_DB}"
     )
     return df_updated

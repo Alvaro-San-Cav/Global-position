@@ -92,8 +92,8 @@ export function CryptoDialog({ operation }: { operation?: CryptoOperation }) {
     if (!form.Date) return 'La fecha es obligatoria.'
     if (!form.Coin.trim()) return 'La moneda (Coin) es obligatoria.'
     const qty = Number(form.Quantity)
-    if (!form.Quantity.trim() || Number.isNaN(qty) || qty <= 0)
-      return 'La cantidad debe ser un número mayor que 0.'
+    if (!form.Quantity.trim() || Number.isNaN(qty) || qty === 0)
+      return 'La cantidad debe ser distinta de 0 (negativa = venta/salida).'
     return null
   }
 
@@ -196,7 +196,10 @@ export function CryptoDialog({ operation }: { operation?: CryptoOperation }) {
               placeholder="BTC"
             />
           </Field>
-          <Field label="Cantidad *">
+          <Field
+            label="Cantidad *"
+            hint={<p className="mt-1 text-xs text-txt3">Negativa = venta o salida.</p>}
+          >
             <Input
               type="number"
               step="any"

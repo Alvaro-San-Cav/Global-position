@@ -151,8 +151,7 @@ def _post_crypto(date="2024-03-01 10:00", coin="BTC", qty=1.0):
 
 class TestCrypto:
     def test_validation(self):
-        assert _post_crypto(qty=0).status_code == 422
-        assert _post_crypto(qty=-1).status_code == 422
+        assert _post_crypto(qty=0).status_code == 400
         assert _post_crypto(date="1980-01-01").status_code == 400
         assert _post_crypto(date="2999-01-01").status_code == 400
         assert _post_crypto(date="garbage").status_code == 400
@@ -160,6 +159,12 @@ class TestCrypto:
         assert _post_crypto(coin="BT/C").status_code == 400
         r = client.post("/api/crypto", json={"Date": "2024-01-01", "Coin": "BTC", "Quantity": "nan"})
         assert r.status_code == 422
+
+    def test_negative_quantity_is_an_outflow(self):
+        assert _post_crypto("2024-03-01 10:00", "BTC", 1.0).status_code == 200
+        assert _post_crypto("2024-04-01 10:00", "BTC", -0.25).status_code == 200
+        rows = client.get("/api/crypto").json()
+        assert sorted(r["Quantity"] for r in rows) == [-0.25, 1.0]
 
     def test_get_has_id_and_fingerprint(self):
         _post_crypto()

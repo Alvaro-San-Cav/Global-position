@@ -872,8 +872,10 @@ def _validate_crypto_body(body: CryptoOperationCreate) -> dict:
         raise HTTPException(400, "Coin es obligatorio")
     if not re.fullmatch(r"[A-Z0-9._-]{1,32}", coin):
         raise HTTPException(400, "Coin solo admite letras, números, '.', '_' y '-'.")
-    if pd.isna(quantity) or not np.isfinite(float(quantity)) or float(quantity) <= 0.0:
-        raise HTTPException(400, "Quantity debe ser un número positivo")
+    if pd.isna(quantity) or not np.isfinite(float(quantity)) or float(quantity) == 0.0:
+        raise HTTPException(
+            400, "Quantity debe ser un número distinto de 0 (positivo = entrada, negativo = salida)"
+        )
 
     if not product:
         product = coin

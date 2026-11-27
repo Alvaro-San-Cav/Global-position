@@ -256,7 +256,8 @@ class CryptoOperation(BaseModel):
 class CryptoOperationCreate(BaseModel):
     Date: str = Field(max_length=40)
     Coin: str = Field(max_length=32)
-    Quantity: float = Field(gt=0, allow_inf_nan=False)
+    # Signed: > 0 entrada/compra, < 0 salida/venta. 0 is rejected server-side.
+    Quantity: float = Field(allow_inf_nan=False)
     Product: str = Field(default="", max_length=120)
     ticker: str = Field(default="", max_length=40)
     # Optional optimistic-concurrency token for PUT (same as ?fingerprint=).

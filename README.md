@@ -199,9 +199,16 @@ Toda la configuración de fuentes, benchmark y ajustes vive en
   "file_pattern": "binance*.csv",
   "column_map": { "Date": "UTC_Time", "Coin": "Coin", "Quantity": "Change", "Operation": "Operation" },
   "coins": ["BTC", "ETH"],
-  "buy_operations": ["Transaction Buy", "Binance Convert", "Crypto Box"]
+  "exclude_coins": ["EUR", "USDT", "USDC"],
+  "buy_operations": ["Transaction Buy", "Transaction Revenue", "Binance Convert", "Crypto Box"],
+  "sell_operations": ["Transaction Sold", "Transaction Spend", "Binance Convert", "Withdraw", "Send"]
 }]
 ```
+
+`buy_operations` solo importa importes positivos (entradas); `sell_operations`
+solo importes negativos (ventas, conversiones, retiradas), que restan saldo y
+capital aportado al tipo del día. Una operación puede estar en ambas listas.
+`exclude_coins` descarta las patas fiat/stablecoin de cada operación.
 
 ### Benchmark y ajustes
 
